@@ -9,7 +9,7 @@
             storyTitle: title,
             permanentLore: "",
             plotline: "",
-            currentStage: 1,
+            completedEvents: [],
             loreEntries: [],
             endings: [
                 { id: "end_1", name: "结局 A", desc: "", prob: 0 },
@@ -68,7 +68,7 @@
                 storyTitle: root.storyTitle || "未命名剧情线",
                 permanentLore: root.permanentLore || "",
                 plotline: root.plotline || "",
-                currentStage: typeof root.currentStage === "number" ? root.currentStage : 1,
+                completedEvents: Array.isArray(root.completedEvents) ? root.completedEvents : [],
                 loreEntries: Array.isArray(root.loreEntries) ? root.loreEntries : [],
                 endings: Array.isArray(root.endings) && root.endings.length
                     ? root.endings
@@ -103,7 +103,7 @@
         const pkg = root.packages.find(p => p.id === root.activePackageId) || root.packages[0];
         if (typeof pkg.authorPasswordHash === "undefined") pkg.authorPasswordHash = "";
         if (typeof pkg.permanentLore !== "string") pkg.permanentLore = "";
-        if (typeof pkg.currentStage !== "number" || pkg.currentStage < 1) pkg.currentStage = 1;
+        if (!Array.isArray(pkg.completedEvents)) pkg.completedEvents = [];
         if (!Array.isArray(pkg.loreEntries)) pkg.loreEntries = [];
         if (!Array.isArray(pkg.endings) || pkg.endings.length === 0) {
             pkg.endings = [
@@ -136,14 +136,31 @@
     }
 
     /* =========================================
-       分段解析与关键词触发扫描
+       独立事件解析与关键词触发扫描
        ========================================= */
-    function getPlotStages(plotline) {
+    function getPlotEvents(plotline) {
         if (!plotline || !plotline.trim()) return [];
         return plotline
-            .split(/\r?\n\s*---+\s*\r?\n/)
+            .split(/^\s*(?:-{3,}|—{3,})\s*$/m)
             .map(s => s.trim())
             .filter(Boolean);
+    }
+
+    function getEventPreview(text, num) {
+        const firstLine = String(text || "").split(/\r?\n/)[0].replace(/^[-#*•\s]+/, "").trim();
+        if (!firstLine) return `事件 #${num}`;
+        return firstLine.length > 26 ? firstLine.slice(0, 26) + "…" : firstLine;
+    }
+
+    function getValidCompletedSet(pkg, totalEvents) {
+        const set = new Set();
+        (pkg.completedEvents || []).forEach(n => {
+            const num = Number(n);
+            if (Number.isInteger(num) && num >= 1 && num <= totalEvents) {
+                set.add(num);
+            }
+        });
+        return set;
     }
 
     function getTriggeredLoreTexts(pkg) {
@@ -152,7 +169,6 @@
         const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
         if (!chat.length) return [];
 
-        // 扫描最近 3 轮对话，命中关键词才注入
         const recentText = chat
             .slice(-3)
             .map(m => (m && m.mes ? String(m.mes) : ""))
@@ -244,7 +260,7 @@
     }
 
     /* =========================================
-       解析当前消息中的阶段与结局分数
+       解析当前消息中的已完成事件与结局分数
        ========================================= */
     function parseSteerDataFromText(text) {
         if (!text) return null;
@@ -270,7 +286,6 @@
             const idx = typeof messageId === "number" ? messageId : chat.length - 1;
             const msg = chat[idx];
             if (!msg || msg.is_user || !msg.mes) {
-                // 玩家发消息时刷新一次，确保关键词触发设定及时注入
                 injectPlotPrompt();
                 return;
             }
@@ -292,12 +307,18 @@
                     });
                 }
 
-                if (typeof data.stage === "number" && !Number.isNaN(data.stage)) {
-                    const totalStages = Math.max(1, getPlotStages(pkg.plotline).length);
-                    const nextStage = Math.max(1, Math.min(totalStages, Math.round(data.stage)));
-                    if (pkg.currentStage !== nextStage) {
-                        pkg.currentStage = nextStage;
-                        updated = true;
+                if (Array.isArray(data.done) && data.done.length > 0) {
+                    const totalEvents = getPlotEvents(pkg.plotline).length;
+                    const doneSet = getValidCompletedSet(pkg, totalEvents);
+                    data.done.forEach(n => {
+                        const num = Math.round(Number(n));
+                        if (Number.isInteger(num) && num >= 1 && num <= totalEvents && !doneSet.has(num)) {
+                            doneSet.add(num);
+                            updated = true;
+                        }
+                    });
+                    if (updated) {
+                        pkg.completedEvents = Array.from(doneSet).sort((a, b) => a - b);
                     }
                 }
             }
@@ -317,7 +338,7 @@
     }
 
     /* =========================================
-       核心：向 AI 注入常驻设定 + 滑动窗口主线 + 命中关键词设定 + 结局判定
+       核心：向 AI 注入常驻设定 + 未完成独立事件 + 命中关键词设定 + 结局判定
        ========================================= */
     function injectPlotPrompt() {
         try {
@@ -328,10 +349,10 @@
             const pkg = getActivePackage();
             const promptType = ctx.extension_prompt_types ? ctx.extension_prompt_types.IN_PROMPT : 1;
 
-            const stages = getPlotStages(pkg.plotline);
+            const events = getPlotEvents(pkg.plotline);
             const hasContent = Boolean(
                 pkg.permanentLore.trim() ||
-                stages.length > 0 ||
+                events.length > 0 ||
                 pkg.endings.length > 0 ||
                 (pkg.loreEntries && pkg.loreEntries.length > 0)
             );
@@ -342,8 +363,8 @@
             }
 
             const sections = [
-                "[系统隐藏指令：剧情大纲与结局累加判定系统]",
-                "你必须在保持角色扮演自然流畅的前提下，严格遵循以下设定与剧情推进节奏。已经发生或已经完成的剧情与线索直接跳过，绝不重复触发，顺着当前进度自然往后推进。"
+                "[系统隐藏指令：剧情事件与结局累加判定系统]",
+                "你必须在保持角色扮演自然流畅的前提下，严格遵循以下设定与事件条件。已完成的事件已自动省略，绝不重复触发。"
             ];
 
             // 1. 常驻设定
@@ -351,20 +372,28 @@
                 sections.push("", "【常驻核心设定（始终生效）】", pkg.permanentLore.trim());
             }
 
-            // 2. 分阶段主线（滑动窗口：当前在第 N 段，则跳过 N-2 及之前，保留 N-1 与 N 及之后）
-            const totalStages = stages.length;
-            const curStage = totalStages > 0 ? Math.max(1, Math.min(totalStages, pkg.currentStage || 1)) : 1;
-            if (totalStages > 0) {
-                const startIdx = Math.max(0, curStage - 2);
-                const visibleStagesText = stages
-                    .slice(startIdx)
-                    .map((text, offset) => `【第 ${startIdx + offset + 1} 阶段】\n${text}`)
-                    .join("\n\n");
+            // 2. 独立事件清单（过哪条藏哪条，不分顺序）
+            const totalEvents = events.length;
+            if (totalEvents > 0) {
+                const doneSet = getValidCompletedSet(pkg, totalEvents);
+                const doneList = Array.from(doneSet).sort((a, b) => a - b);
+                const remainingTexts = [];
+
+                events.forEach((text, i) => {
+                    const num = i + 1;
+                    if (!doneSet.has(num)) {
+                        remainingTexts.push(`【事件 #${num}】\n${text}`);
+                    }
+                });
+
+                const summaryLine = doneList.length > 0
+                    ? `（共 ${totalEvents} 项，当前已完成 ${doneList.length} 项：#${doneList.join(", #")}，已完成项已自动省略）`
+                    : `（共 ${totalEvents} 项，当前已完成 0 项，无先后顺序要求）`;
 
                 sections.push(
                     "",
-                    `【主线剧情大纲（共 ${totalStages} 阶段，当前处于第 ${curStage} 阶段；更早已完成阶段已自动省略）】`,
-                    visibleStagesText
+                    `【待触发/未完成剧情与条件清单】${summaryLine}`,
+                    remainingTexts.length > 0 ? remainingTexts.join("\n\n") : "（所有事件均已完成）"
                 );
             }
 
@@ -388,19 +417,19 @@
                 "【预设结局分支（初始均为 0%）】",
                 endingsText,
                 "",
-                "【结局与阶段判定铁律】",
+                "【结局与事件完成判定铁律】",
                 "1. 所有结局初始为 0%，各自独立累加，不需要总和为 100%。",
                 "2. 每轮回复，请判断本轮剧情最偏向哪一个结局，【每次只能给这 1 个最偏向的结局增加数值】（根据剧情权重增加 5~15，上限 100），其他结局数值保持原样不变；若本轮纯日常无偏向，则全部保持不变。",
                 "3. 当剧情推进至终局阶段时，请以【当前数值最高】的那个结局作为最终走向并收束剧情。",
-                totalStages > 1
-                    ? `4. 请根据本轮剧情进度，在 stage 字段如实填写当前所处的阶段编号（1~${totalStages}，推进到下一阶段时再递增，未进入下一阶段保持 ${curStage}）。`
-                    : "4. stage 字段填 1 即可。",
+                totalEvents > 0
+                    ? "4. done 字段：仅当玩家在本轮【确实主动触发并完成了】上述待触发清单中的某项事件/条件时，才把该事件的编号填入 done 数组（如 [2] 或 [1, 4]）；未真正完成或仅仅刚提起时，务必填 []。"
+                    : "4. done 字段填 [] 即可。",
                 "",
                 "【强制输出格式】",
                 "在每次回复的最末尾，必须附加一个隐藏的 JSON 判定块，严格使用 <plot_steer> 和 </plot_steer> 包裹（不要套用代码块）：",
                 "<plot_steer>",
                 "{",
-                `  "stage": ${curStage},`,
+                '  "done": [],',
                 `  "probs": { ${pkg.endings.map(e => `"${e.id}": ${e.prob}`).join(", ")} }`,
                 "}",
                 "</plot_steer>"
@@ -611,11 +640,12 @@
                 const isActive = p.id === activePkg.id;
                 const isLockedPkg = Boolean(p.passwordHash || p.authorPasswordHash);
                 const maxEnd = (p.endings || []).reduce((best, cur) => (cur.prob > (best ? best.prob : -1) ? cur : best), null);
-                const totalSt = getPlotStages(p.plotline).length;
-                const stageStr = totalSt > 1 ? ` · 第${p.currentStage || 1}/${totalSt}段` : "";
+                const totalEv = getPlotEvents(p.plotline).length;
+                const doneCnt = getValidCompletedSet(p, totalEv).size;
+                const evStr = totalEv > 0 ? ` · 已过${doneCnt}/${totalEv}项` : "";
                 const metaText = p.isSealed
-                    ? (isLockedPkg ? `封印封包 · 🔒 加密存档${stageStr}` : `封印封包${stageStr}`)
-                    : (maxEnd && maxEnd.prob > 0 ? `自建 · 领先：${escapeHtml(maxEnd.name)} (${maxEnd.prob}%)${stageStr}` : `自建 · 初始 0%${stageStr}`);
+                    ? (isLockedPkg ? `封印封包 · 🔒 加密存档${evStr}` : `封印封包${evStr}`)
+                    : (maxEnd && maxEnd.prob > 0 ? `自建 · 领先：${escapeHtml(maxEnd.name)} (${maxEnd.prob}%)${evStr}` : `自建 · 初始 0%${evStr}`);
 
                 return `
                     <div class="ps-pkg-item ${isActive ? "ps-pkg-active" : ""}" data-pkg-id="${escapeHtml(p.id)}">
@@ -722,7 +752,7 @@
                     <div style="font-size:15px;font-weight:500;">${escapeHtml(pkg.storyTitle)}</div>
                     <div class="ps-lock-desc">
                         当前剧情线与结局大纲已加密锁定。<br>
-                        输入玩家密码可查看结局进度；输入作者密码可直接进入编辑模式。
+                        输入玩家密码可查看结局与事件进度；输入作者密码可直接进入编辑模式。
                     </div>
                     <div class="ps-input-row">
                         <input type="password" id="ps-unlock-input" class="ps-input" placeholder="输入解锁密码或作者密码..." />
@@ -758,7 +788,7 @@
 
         tabsEl.innerHTML = `
             <div class="ps-tabs">
-                <div class="ps-tab ${activeTab === "fate" ? "ps-active" : ""}" data-tab="fate">结局与阶段进度</div>
+                <div class="ps-tab ${activeTab === "fate" ? "ps-active" : ""}" data-tab="fate">结局与事件进度</div>
                 <div class="ps-tab ${activeTab === "edit" ? "ps-active" : ""}" data-tab="edit">${canEdit ? "大纲与结局编辑" : "大纲内容（只读）"}</div>
             </div>
         `;
@@ -816,24 +846,34 @@
 
     function renderFateTab(bodyEl) {
         const pkg = getActivePackage();
-        const stages = getPlotStages(pkg.plotline);
-        const totalStages = Math.max(1, stages.length);
-        const curStage = Math.max(1, Math.min(totalStages, pkg.currentStage || 1));
-        const skippedCount = Math.max(0, curStage - 2);
+        const canSeeText = !pkg.isSealed || isAuthorUnlocked;
+        const events = getPlotEvents(pkg.plotline);
+        const totalEvents = events.length;
+        const doneSet = getValidCompletedSet(pkg, totalEvents);
         const maxProb = pkg.endings.reduce((m, e) => Math.max(m, e.prob || 0), 0);
 
-        const stageSectionHtml = totalStages > 1 ? `
+        const checklistHtml = totalEvents > 0 ? `
             <div class="ps-section">
-                <div class="ps-stage-box">
-                    <div class="ps-stage-info">
-                        <span class="ps-stage-title">当前主线阶段：第 ${curStage} / ${totalStages} 段</span>
-                        <span class="ps-stage-sub">${skippedCount > 0 ? `已自动跳过前 ${skippedCount} 段旧剧情（省 Token）` : "当前读取完整前期剧情"}</span>
-                    </div>
-                    <div class="ps-stage-controls">
-                        <button id="ps-stage-prev" class="ps-btn ps-btn-sm" ${curStage <= 1 ? "disabled" : ""}>-</button>
-                        <button id="ps-stage-next" class="ps-btn ps-btn-sm" ${curStage >= totalStages ? "disabled" : ""}>+</button>
-                    </div>
+                <div class="ps-section-header">
+                    <span class="ps-label">独立事件清单（已完成 ${doneSet.size} / ${totalEvents} 项 · 过哪条藏哪条）</span>
                 </div>
+                <div class="ps-checklist">
+                    ${events.map((text, idx) => {
+                        const num = idx + 1;
+                        const isDone = doneSet.has(num);
+                        const labelText = (canSeeText || isDone)
+                            ? `#${num} ${getEventPreview(text, num)}`
+                            : `#${num} 未触发事件（防剧透隐藏）`;
+                        return `
+                            <div class="ps-check-item ${isDone ? "ps-done" : ""}" data-ev-num="${num}" title="点击手动切换完成状态">
+                                <div class="ps-check-box">${isDone ? "✓" : ""}</div>
+                                <div class="ps-check-text">${escapeHtml(labelText)}</div>
+                                <div class="ps-check-status">${isDone ? "已跳过" : "待触发"}</div>
+                            </div>
+                        `;
+                    }).join("")}
+                </div>
+                <div class="ps-hint">已完成项将自动跳过不再发给 AI（省 Token）。若 AI 漏判或误判，可点击对应条目手动勾选/取消。</div>
             </div>
         ` : "";
 
@@ -855,11 +895,11 @@
             : `<div class="ps-hint">尚未设置任何结局。</div>`;
 
         bodyEl.innerHTML = `
-            ${stageSectionHtml}
+            ${checklistHtml}
             <div class="ps-section">
                 <div class="ps-section-header">
                     <span class="ps-label">当前结局偏向进度（初始 0%，单轮累加）</span>
-                    <button id="ps-reset-probs" class="ps-btn ps-btn-sm">归零重置</button>
+                    <button id="ps-reset-probs" class="ps-btn ps-btn-sm">全部重置</button>
                 </div>
                 ${probsHtml}
                 <div class="ps-hint" style="margin-top:12px;">
@@ -868,31 +908,25 @@
             </div>
         `;
 
-        const prevBtn = document.getElementById("ps-stage-prev");
-        const nextBtn = document.getElementById("ps-stage-next");
-        if (prevBtn) {
-            prevBtn.addEventListener("click", () => {
-                if (pkg.currentStage > 1) {
-                    pkg.currentStage--;
-                    saveSettings();
-                    renderPanelContent();
+        bodyEl.querySelectorAll(".ps-check-item").forEach(item => {
+            item.addEventListener("click", () => {
+                const num = Number(item.getAttribute("data-ev-num"));
+                const nextSet = getValidCompletedSet(pkg, totalEvents);
+                if (nextSet.has(num)) {
+                    nextSet.delete(num);
+                } else {
+                    nextSet.add(num);
                 }
+                pkg.completedEvents = Array.from(nextSet).sort((a, b) => a - b);
+                saveSettings();
+                renderPanelContent();
             });
-        }
-        if (nextBtn) {
-            nextBtn.addEventListener("click", () => {
-                if (pkg.currentStage < totalStages) {
-                    pkg.currentStage++;
-                    saveSettings();
-                    renderPanelContent();
-                }
-            });
-        }
+        });
 
         document.getElementById("ps-reset-probs").addEventListener("click", () => {
-            if (!confirm("确定将当前封包的结局进度归零，并重置回第 1 阶段吗？")) return;
+            if (!confirm("确定将当前封包的结局进度归零，并清空已完成事件勾选吗？")) return;
             pkg.endings.forEach(e => { e.prob = 0; });
-            pkg.currentStage = 1;
+            pkg.completedEvents = [];
             saveSettings();
             renderPanelContent();
         });
@@ -902,7 +936,7 @@
         const pkg = getActivePackage();
         const canEdit = !pkg.isSealed || isAuthorUnlocked;
         const disabledAttr = canEdit ? "" : "disabled";
-        const stageCount = getPlotStages(pkg.plotline).length;
+        const eventCount = getPlotEvents(pkg.plotline).length;
 
         const loreEditorHtml = pkg.loreEntries.length
             ? pkg.loreEntries.map((entry, idx) => `
@@ -984,9 +1018,9 @@
             </div>
             <div class="ps-section">
                 <div class="ps-section-header">
-                    <span class="ps-label">分阶段主线大纲（当前已识别 ${stageCount} 段）</span>
+                    <span class="ps-label" id="ps-event-count-label">独立剧情 / 条件清单（当前已识别 ${eventCount} 项）</span>
                 </div>
-                <textarea id="ps-plotline" class="ps-textarea" placeholder="在每段剧情之间单独起一行输入 --- 即可分段。推到第3段自动跳过第1段、保留第2段，极大节省 Token..." ${disabledAttr}>${escapeHtml(pkg.plotline)}</textarea>
+                <textarea id="ps-plotline" class="ps-textarea" placeholder="在每条独立剧情/条件之间单独起一行输入 --- 即可分隔。不按顺序，玩家过哪条自动隐藏哪条，极大节省 Token..." ${disabledAttr}>${escapeHtml(pkg.plotline)}</textarea>
             </div>
             <div class="ps-section">
                 <div class="ps-section-header">
@@ -1036,6 +1070,10 @@
             });
             document.getElementById("ps-plotline").addEventListener("input", (e) => {
                 pkg.plotline = e.target.value;
+                const countLabel = document.getElementById("ps-event-count-label");
+                if (countLabel) {
+                    countLabel.textContent = `独立剧情 / 条件清单（当前已识别 ${getPlotEvents(pkg.plotline).length} 项）`;
+                }
                 saveSettings();
             });
 
@@ -1179,12 +1217,12 @@
                     if (!confirm("你还没有设置任何密码，确定要导出无密码封包吗？")) return;
                 }
                 const out = {
-                    version: "1.4",
+                    version: "1.5",
                     isSealed: true,
                     storyTitle: pkg.storyTitle,
                     permanentLore: pkg.permanentLore || "",
                     plotline: pkg.plotline,
-                    currentStage: 1,
+                    completedEvents: [],
                     loreEntries: Array.isArray(pkg.loreEntries) ? pkg.loreEntries : [],
                     endings: pkg.endings.map(e => ({ ...e, prob: 0 })),
                     passwordHash: pkg.passwordHash,
@@ -1233,7 +1271,7 @@
                     storyTitle: parsed.storyTitle || "导入的剧情线",
                     permanentLore: parsed.permanentLore || "",
                     plotline: parsed.plotline,
-                    currentStage: 1,
+                    completedEvents: [],
                     loreEntries: Array.isArray(parsed.loreEntries) ? parsed.loreEntries : [],
                     endings: parsed.endings.map(end => ({
                         id: end.id || ("end_" + Date.now() + "_" + Math.floor(Math.random() * 1000)),
