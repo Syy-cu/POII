@@ -7,7 +7,10 @@
         return {
             id: "pkg_" + ts + "_" + Math.floor(Math.random() * 1000),
             storyTitle: title,
+            permanentLore: "",
             plotline: "",
+            currentStage: 1,
+            loreEntries: [],
             endings: [
                 { id: "end_1", name: "结局 A", desc: "", prob: 0 },
                 { id: "end_2", name: "结局 B", desc: "", prob: 0 }
@@ -59,12 +62,14 @@
 
         const root = extSettings[MODULE_NAME];
 
-        // 兼容旧版单剧情线结构，自动迁入封包列表
         if (!Array.isArray(root.packages)) {
             const migrated = {
                 id: "pkg_migrated",
                 storyTitle: root.storyTitle || "未命名剧情线",
+                permanentLore: root.permanentLore || "",
                 plotline: root.plotline || "",
+                currentStage: typeof root.currentStage === "number" ? root.currentStage : 1,
+                loreEntries: Array.isArray(root.loreEntries) ? root.loreEntries : [],
                 endings: Array.isArray(root.endings) && root.endings.length
                     ? root.endings
                     : [
@@ -97,6 +102,9 @@
         const root = getRootSettings();
         const pkg = root.packages.find(p => p.id === root.activePackageId) || root.packages[0];
         if (typeof pkg.authorPasswordHash === "undefined") pkg.authorPasswordHash = "";
+        if (typeof pkg.permanentLore !== "string") pkg.permanentLore = "";
+        if (typeof pkg.currentStage !== "number" || pkg.currentStage < 1) pkg.currentStage = 1;
+        if (!Array.isArray(pkg.loreEntries)) pkg.loreEntries = [];
         if (!Array.isArray(pkg.endings) || pkg.endings.length === 0) {
             pkg.endings = [
                 { id: "end_1", name: "结局 A", desc: "", prob: 0 },
@@ -125,6 +133,47 @@
             .replace(/</g, amp + "lt;")
             .replace(/>/g, amp + "gt;")
             .replace(/"/g, amp + "quot;");
+    }
+
+    /* =========================================
+       分段解析与关键词触发扫描
+       ========================================= */
+    function getPlotStages(plotline) {
+        if (!plotline || !plotline.trim()) return [];
+        return plotline
+            .split(/\r?\n\s*---+\s*\r?\n/)
+            .map(s => s.trim())
+            .filter(Boolean);
+    }
+
+    function getTriggeredLoreTexts(pkg) {
+        if (!Array.isArray(pkg.loreEntries) || pkg.loreEntries.length === 0) return [];
+        const ctx = getContextSafe();
+        const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+        if (!chat.length) return [];
+
+        // 扫描最近 3 轮对话，命中关键词才注入
+        const recentText = chat
+            .slice(-3)
+            .map(m => (m && m.mes ? String(m.mes) : ""))
+            .join("\n")
+            .toLowerCase();
+
+        if (!recentText.trim()) return [];
+
+        const matched = [];
+        pkg.loreEntries.forEach(entry => {
+            if (!entry || !entry.keywords || !entry.content || !entry.content.trim()) return;
+            const keys = entry.keywords
+                .split(/[,，]/)
+                .map(k => k.trim().toLowerCase())
+                .filter(Boolean);
+            if (keys.some(k => recentText.includes(k))) {
+                matched.push(entry.content.trim());
+            }
+        });
+
+        return matched;
     }
 
     /* =========================================
@@ -195,38 +244,21 @@
     }
 
     /* =========================================
-       解析当前消息中的结局分数
+       解析当前消息中的阶段与结局分数
        ========================================= */
-    function parseProbsFromText(text) {
+    function parseSteerDataFromText(text) {
         if (!text) return null;
         const regex = /<plot_steer>([\s\S]*?)<\/plot_steer>/i;
         const match = text.match(regex);
         if (!match) return null;
         try {
-            const data = JSON.parse(match[1].trim());
-            return data && data.probs && typeof data.probs === "object" ? data.probs : null;
+            return JSON.parse(match[1].trim());
         } catch (e) {
             return null;
         }
     }
 
-    function applyProbsToEndings(probs) {
-        if (!probs || typeof probs !== "object") return false;
-        const pkg = getActivePackage();
-        let changed = false;
-        pkg.endings.forEach(e => {
-            if (typeof probs[e.id] === "number") {
-                const nextProb = Math.max(0, Math.min(100, Math.round(probs[e.id])));
-                if (e.prob !== nextProb) {
-                    e.prob = nextProb;
-                    changed = true;
-                }
-            }
-        });
-        return changed;
-    }
-
-    function syncProbsFromCurrentMessage(messageId) {
+    function syncFromCurrentMessage(messageId) {
         try {
             const root = getRootSettings();
             if (!root.enabled) return;
@@ -237,16 +269,47 @@
 
             const idx = typeof messageId === "number" ? messageId : chat.length - 1;
             const msg = chat[idx];
-            if (!msg || msg.is_user || !msg.mes) return;
+            if (!msg || msg.is_user || !msg.mes) {
+                // 玩家发消息时刷新一次，确保关键词触发设定及时注入
+                injectPlotPrompt();
+                return;
+            }
 
-            const probs = parseProbsFromText(msg.mes);
-            if (probs) {
-                applyProbsToEndings(probs);
+            const data = parseSteerDataFromText(msg.mes);
+            const pkg = getActivePackage();
+            let updated = false;
+
+            if (data) {
+                if (data.probs && typeof data.probs === "object") {
+                    pkg.endings.forEach(e => {
+                        if (typeof data.probs[e.id] === "number") {
+                            const nextProb = Math.max(0, Math.min(100, Math.round(data.probs[e.id])));
+                            if (e.prob !== nextProb) {
+                                e.prob = nextProb;
+                                updated = true;
+                            }
+                        }
+                    });
+                }
+
+                if (typeof data.stage === "number" && !Number.isNaN(data.stage)) {
+                    const totalStages = Math.max(1, getPlotStages(pkg.plotline).length);
+                    const nextStage = Math.max(1, Math.min(totalStages, Math.round(data.stage)));
+                    if (pkg.currentStage !== nextStage) {
+                        pkg.currentStage = nextStage;
+                        updated = true;
+                    }
+                }
+            }
+
+            if (updated) {
                 saveSettings();
                 const overlay = document.getElementById("ps-modal-overlay");
                 if (overlay && overlay.classList.contains("ps-open")) {
                     renderPanelContent();
                 }
+            } else {
+                injectPlotPrompt();
             }
         } catch (err) {
             console.warn("[Plot Steering] 解析 <plot_steer> 失败:", err);
@@ -254,7 +317,7 @@
     }
 
     /* =========================================
-       核心：向 AI 注入当前选中封包的大纲与单结局累加规则
+       核心：向 AI 注入常驻设定 + 滑动窗口主线 + 命中关键词设定 + 结局判定
        ========================================= */
     function injectPlotPrompt() {
         try {
@@ -265,40 +328,85 @@
             const pkg = getActivePackage();
             const promptType = ctx.extension_prompt_types ? ctx.extension_prompt_types.IN_PROMPT : 1;
 
-            if (!root.enabled || (!pkg.plotline.trim() && pkg.endings.length === 0)) {
+            const stages = getPlotStages(pkg.plotline);
+            const hasContent = Boolean(
+                pkg.permanentLore.trim() ||
+                stages.length > 0 ||
+                pkg.endings.length > 0 ||
+                (pkg.loreEntries && pkg.loreEntries.length > 0)
+            );
+
+            if (!root.enabled || !hasContent) {
                 ctx.setExtensionPrompt(PROMPT_KEY, "", promptType, 0);
                 return;
             }
 
+            const sections = [
+                "[系统隐藏指令：剧情大纲与结局累加判定系统]",
+                "你必须在保持角色扮演自然流畅的前提下，严格遵循以下设定与剧情推进节奏。已经发生或已经完成的剧情与线索直接跳过，绝不重复触发，顺着当前进度自然往后推进。"
+            ];
+
+            // 1. 常驻设定
+            if (pkg.permanentLore && pkg.permanentLore.trim()) {
+                sections.push("", "【常驻核心设定（始终生效）】", pkg.permanentLore.trim());
+            }
+
+            // 2. 分阶段主线（滑动窗口：当前在第 N 段，则跳过 N-2 及之前，保留 N-1 与 N 及之后）
+            const totalStages = stages.length;
+            const curStage = totalStages > 0 ? Math.max(1, Math.min(totalStages, pkg.currentStage || 1)) : 1;
+            if (totalStages > 0) {
+                const startIdx = Math.max(0, curStage - 2);
+                const visibleStagesText = stages
+                    .slice(startIdx)
+                    .map((text, offset) => `【第 ${startIdx + offset + 1} 阶段】\n${text}`)
+                    .join("\n\n");
+
+                sections.push(
+                    "",
+                    `【主线剧情大纲（共 ${totalStages} 阶段，当前处于第 ${curStage} 阶段；更早已完成阶段已自动省略）】`,
+                    visibleStagesText
+                );
+            }
+
+            // 3. 关键词触发设定（仅注入命中的）
+            const triggeredLore = getTriggeredLoreTexts(pkg);
+            if (triggeredLore.length > 0) {
+                sections.push(
+                    "",
+                    "【当前触发的隐藏补充设定】",
+                    triggeredLore.map((t, i) => `${i + 1}. ${t}`).join("\n")
+                );
+            }
+
+            // 4. 结局分支
             const endingsText = pkg.endings
                 .map((e, i) => `${i + 1}. [ID:${e.id}] ${e.name}（当前偏向进度 ${e.prob}%）：${e.desc || "无详细描述"}`)
                 .join("\n");
 
-            const promptText = [
-                "[系统隐藏指令：剧情大纲与结局累加判定系统]",
-                "你必须在保持角色扮演自然流畅的前提下，严格遵循以下主线大纲与结局设定。请结合当前对话历史与已有记忆/设定判断当前进度：已经发生或已经完成的剧情与线索直接跳过，绝不重复触发，顺着当前进度自然往后推进。",
-                "",
-                "【主线大纲】",
-                pkg.plotline || "（未设定）",
+            sections.push(
                 "",
                 "【预设结局分支（初始均为 0%）】",
                 endingsText,
                 "",
-                "【结局判定与加分铁律】",
+                "【结局与阶段判定铁律】",
                 "1. 所有结局初始为 0%，各自独立累加，不需要总和为 100%。",
                 "2. 每轮回复，请判断本轮剧情最偏向哪一个结局，【每次只能给这 1 个最偏向的结局增加数值】（根据剧情权重增加 5~15，上限 100），其他结局数值保持原样不变；若本轮纯日常无偏向，则全部保持不变。",
                 "3. 当剧情推进至终局阶段时，请以【当前数值最高】的那个结局作为最终走向并收束剧情。",
+                totalStages > 1
+                    ? `4. 请根据本轮剧情进度，在 stage 字段如实填写当前所处的阶段编号（1~${totalStages}，推进到下一阶段时再递增，未进入下一阶段保持 ${curStage}）。`
+                    : "4. stage 字段填 1 即可。",
                 "",
                 "【强制输出格式】",
-                "在每次回复的最末尾，必须附加一个隐藏的 JSON 判定块，严格使用 <plot_steer> 和 </plot_steer> 包裹（不要套用代码块），输出更新后的各结局数值：",
+                "在每次回复的最末尾，必须附加一个隐藏的 JSON 判定块，严格使用 <plot_steer> 和 </plot_steer> 包裹（不要套用代码块）：",
                 "<plot_steer>",
                 "{",
+                `  "stage": ${curStage},`,
                 `  "probs": { ${pkg.endings.map(e => `"${e.id}": ${e.prob}`).join(", ")} }`,
                 "}",
                 "</plot_steer>"
-            ].join("\n");
+            );
 
-            ctx.setExtensionPrompt(PROMPT_KEY, promptText, promptType, 1);
+            ctx.setExtensionPrompt(PROMPT_KEY, sections.join("\n"), promptType, 1);
         } catch (e) {
             console.warn("[Plot Steering] 注入大纲异常:", e);
         }
@@ -503,9 +611,11 @@
                 const isActive = p.id === activePkg.id;
                 const isLockedPkg = Boolean(p.passwordHash || p.authorPasswordHash);
                 const maxEnd = (p.endings || []).reduce((best, cur) => (cur.prob > (best ? best.prob : -1) ? cur : best), null);
+                const totalSt = getPlotStages(p.plotline).length;
+                const stageStr = totalSt > 1 ? ` · 第${p.currentStage || 1}/${totalSt}段` : "";
                 const metaText = p.isSealed
-                    ? (isLockedPkg ? "封印封包 · 🔒 加密存档" : "封印封包")
-                    : (maxEnd && maxEnd.prob > 0 ? `自建 · 领先：${escapeHtml(maxEnd.name)} (${maxEnd.prob}%)` : "自建 · 初始 0%");
+                    ? (isLockedPkg ? `封印封包 · 🔒 加密存档${stageStr}` : `封印封包${stageStr}`)
+                    : (maxEnd && maxEnd.prob > 0 ? `自建 · 领先：${escapeHtml(maxEnd.name)} (${maxEnd.prob}%)${stageStr}` : `自建 · 初始 0%${stageStr}`);
 
                 return `
                     <div class="ps-pkg-item ${isActive ? "ps-pkg-active" : ""}" data-pkg-id="${escapeHtml(p.id)}">
@@ -554,8 +664,7 @@
             containerEl.querySelectorAll(".ps-pkg-item").forEach(item => {
                 item.addEventListener("click", (e) => {
                     if (e.target.closest(".ps-del-pkg-btn")) return;
-                    const id = item.getAttribute("data-pkg-id");
-                    switchPackage(id);
+                    switchPackage(item.getAttribute("data-pkg-id"));
                 });
             });
 
@@ -649,7 +758,7 @@
 
         tabsEl.innerHTML = `
             <div class="ps-tabs">
-                <div class="ps-tab ${activeTab === "fate" ? "ps-active" : ""}" data-tab="fate">结局偏向进度</div>
+                <div class="ps-tab ${activeTab === "fate" ? "ps-active" : ""}" data-tab="fate">结局与阶段进度</div>
                 <div class="ps-tab ${activeTab === "edit" ? "ps-active" : ""}" data-tab="edit">${canEdit ? "大纲与结局编辑" : "大纲内容（只读）"}</div>
             </div>
         `;
@@ -707,7 +816,26 @@
 
     function renderFateTab(bodyEl) {
         const pkg = getActivePackage();
+        const stages = getPlotStages(pkg.plotline);
+        const totalStages = Math.max(1, stages.length);
+        const curStage = Math.max(1, Math.min(totalStages, pkg.currentStage || 1));
+        const skippedCount = Math.max(0, curStage - 2);
         const maxProb = pkg.endings.reduce((m, e) => Math.max(m, e.prob || 0), 0);
+
+        const stageSectionHtml = totalStages > 1 ? `
+            <div class="ps-section">
+                <div class="ps-stage-box">
+                    <div class="ps-stage-info">
+                        <span class="ps-stage-title">当前主线阶段：第 ${curStage} / ${totalStages} 段</span>
+                        <span class="ps-stage-sub">${skippedCount > 0 ? `已自动跳过前 ${skippedCount} 段旧剧情（省 Token）` : "当前读取完整前期剧情"}</span>
+                    </div>
+                    <div class="ps-stage-controls">
+                        <button id="ps-stage-prev" class="ps-btn ps-btn-sm" ${curStage <= 1 ? "disabled" : ""}>-</button>
+                        <button id="ps-stage-next" class="ps-btn ps-btn-sm" ${curStage >= totalStages ? "disabled" : ""}>+</button>
+                    </div>
+                </div>
+            </div>
+        ` : "";
 
         const probsHtml = pkg.endings.length
             ? pkg.endings.map(e => {
@@ -727,6 +855,7 @@
             : `<div class="ps-hint">尚未设置任何结局。</div>`;
 
         bodyEl.innerHTML = `
+            ${stageSectionHtml}
             <div class="ps-section">
                 <div class="ps-section-header">
                     <span class="ps-label">当前结局偏向进度（初始 0%，单轮累加）</span>
@@ -739,9 +868,31 @@
             </div>
         `;
 
+        const prevBtn = document.getElementById("ps-stage-prev");
+        const nextBtn = document.getElementById("ps-stage-next");
+        if (prevBtn) {
+            prevBtn.addEventListener("click", () => {
+                if (pkg.currentStage > 1) {
+                    pkg.currentStage--;
+                    saveSettings();
+                    renderPanelContent();
+                }
+            });
+        }
+        if (nextBtn) {
+            nextBtn.addEventListener("click", () => {
+                if (pkg.currentStage < totalStages) {
+                    pkg.currentStage++;
+                    saveSettings();
+                    renderPanelContent();
+                }
+            });
+        }
+
         document.getElementById("ps-reset-probs").addEventListener("click", () => {
-            if (!pkg.endings.length) return;
+            if (!confirm("确定将当前封包的结局进度归零，并重置回第 1 阶段吗？")) return;
             pkg.endings.forEach(e => { e.prob = 0; });
+            pkg.currentStage = 1;
             saveSettings();
             renderPanelContent();
         });
@@ -751,6 +902,19 @@
         const pkg = getActivePackage();
         const canEdit = !pkg.isSealed || isAuthorUnlocked;
         const disabledAttr = canEdit ? "" : "disabled";
+        const stageCount = getPlotStages(pkg.plotline).length;
+
+        const loreEditorHtml = pkg.loreEntries.length
+            ? pkg.loreEntries.map((entry, idx) => `
+                <div class="ps-lore-card">
+                    <div class="ps-lore-top">
+                        <input type="text" class="ps-input ps-lore-keys" data-idx="${idx}" value="${escapeHtml(entry.keywords)}" placeholder="触发关键词（多个用逗号隔开，如：相机,小卖部）" ${disabledAttr} />
+                        ${canEdit ? `<button class="ps-btn ps-btn-danger ps-btn-sm ps-del-lore" data-idx="${idx}">删除</button>` : ""}
+                    </div>
+                    <textarea class="ps-textarea ps-lore-content" data-idx="${idx}" placeholder="提到上述关键词时，才发给 AI 的隐藏设定..." style="min-height:54px;" ${disabledAttr}>${escapeHtml(entry.content)}</textarea>
+                </div>
+            `).join("")
+            : `<div class="ps-hint" style="margin-top:0;">暂无关键词词条。提到关键词才发送，没提到不占 Token。</div>`;
 
         const endingsEditorHtml = pkg.endings.map((e, idx) => `
             <div class="ps-ending-card">
@@ -814,9 +978,22 @@
             </div>
             <div class="ps-section">
                 <div class="ps-section-header">
-                    <span class="ps-label">主线剧情大纲（随每次聊天发送给 AI）</span>
+                    <span class="ps-label">常驻核心设定（每轮必发，可留空）</span>
                 </div>
-                <textarea id="ps-plotline" class="ps-textarea" placeholder="输入核心世界观、主线脉络、关键转折点..." ${disabledAttr}>${escapeHtml(pkg.plotline)}</textarea>
+                <textarea id="ps-permanent-lore" class="ps-textarea" style="min-height:66px;" placeholder="输入始终生效的核心世界观、底设、人物关系..." ${disabledAttr}>${escapeHtml(pkg.permanentLore)}</textarea>
+            </div>
+            <div class="ps-section">
+                <div class="ps-section-header">
+                    <span class="ps-label">分阶段主线大纲（当前已识别 ${stageCount} 段）</span>
+                </div>
+                <textarea id="ps-plotline" class="ps-textarea" placeholder="在每段剧情之间单独起一行输入 --- 即可分段。推到第3段自动跳过第1段、保留第2段，极大节省 Token..." ${disabledAttr}>${escapeHtml(pkg.plotline)}</textarea>
+            </div>
+            <div class="ps-section">
+                <div class="ps-section-header">
+                    <span class="ps-label">关键词触发设定（隐藏世界书，共 ${pkg.loreEntries.length} 条）</span>
+                    ${canEdit ? `<button id="ps-add-lore" class="ps-btn ps-btn-sm">+ 添加词条</button>` : ""}
+                </div>
+                <div id="ps-lore-list">${loreEditorHtml}</div>
             </div>
             <div class="ps-section">
                 <div class="ps-section-header">
@@ -853,9 +1030,41 @@
                 if (nameEl) nameEl.textContent = pkg.storyTitle || "未命名剧情线";
                 saveSettings();
             });
+            document.getElementById("ps-permanent-lore").addEventListener("input", (e) => {
+                pkg.permanentLore = e.target.value;
+                saveSettings();
+            });
             document.getElementById("ps-plotline").addEventListener("input", (e) => {
                 pkg.plotline = e.target.value;
                 saveSettings();
+            });
+
+            document.getElementById("ps-add-lore").addEventListener("click", () => {
+                pkg.loreEntries.push({ id: "lore_" + Date.now(), keywords: "", content: "" });
+                saveSettings();
+                renderPanelContent();
+            });
+
+            bodyEl.querySelectorAll(".ps-lore-keys").forEach(inp => {
+                inp.addEventListener("input", () => {
+                    pkg.loreEntries[Number(inp.getAttribute("data-idx"))].keywords = inp.value;
+                    saveSettings();
+                });
+            });
+
+            bodyEl.querySelectorAll(".ps-lore-content").forEach(ta => {
+                ta.addEventListener("input", () => {
+                    pkg.loreEntries[Number(ta.getAttribute("data-idx"))].content = ta.value;
+                    saveSettings();
+                });
+            });
+
+            bodyEl.querySelectorAll(".ps-del-lore").forEach(btn => {
+                btn.addEventListener("click", () => {
+                    pkg.loreEntries.splice(Number(btn.getAttribute("data-idx")), 1);
+                    saveSettings();
+                    renderPanelContent();
+                });
             });
 
             bodyEl.querySelectorAll(".ps-end-name").forEach(inp => {
@@ -970,10 +1179,13 @@
                     if (!confirm("你还没有设置任何密码，确定要导出无密码封包吗？")) return;
                 }
                 const out = {
-                    version: "1.3",
+                    version: "1.4",
                     isSealed: true,
                     storyTitle: pkg.storyTitle,
+                    permanentLore: pkg.permanentLore || "",
                     plotline: pkg.plotline,
+                    currentStage: 1,
+                    loreEntries: Array.isArray(pkg.loreEntries) ? pkg.loreEntries : [],
                     endings: pkg.endings.map(e => ({ ...e, prob: 0 })),
                     passwordHash: pkg.passwordHash,
                     authorPasswordHash: pkg.authorPasswordHash
@@ -1019,7 +1231,10 @@
                 const newPkg = {
                     id: "pkg_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
                     storyTitle: parsed.storyTitle || "导入的剧情线",
+                    permanentLore: parsed.permanentLore || "",
                     plotline: parsed.plotline,
+                    currentStage: 1,
+                    loreEntries: Array.isArray(parsed.loreEntries) ? parsed.loreEntries : [],
                     endings: parsed.endings.map(end => ({
                         id: end.id || ("end_" + Date.now() + "_" + Math.floor(Math.random() * 1000)),
                         name: end.name || "未命名结局",
@@ -1046,16 +1261,17 @@
     }
 
     /* =========================================
-       可靠启动：监听消息接收、重说切换、编辑与切聊天
+       可靠启动：监听消息发送、接收、重说切换、编辑与切聊天
        ========================================= */
     function bindSillyTavernEvents() {
         if (eventsBound) return;
         const ctx = getContextSafe();
         if (ctx.eventSource && ctx.event_types) {
             const ev = ctx.event_types;
-            if (ev.MESSAGE_RECEIVED) ctx.eventSource.on(ev.MESSAGE_RECEIVED, syncProbsFromCurrentMessage);
-            if (ev.MESSAGE_SWIPED) ctx.eventSource.on(ev.MESSAGE_SWIPED, () => syncProbsFromCurrentMessage());
-            if (ev.MESSAGE_EDITED) ctx.eventSource.on(ev.MESSAGE_EDITED, () => syncProbsFromCurrentMessage());
+            if (ev.MESSAGE_SENT) ctx.eventSource.on(ev.MESSAGE_SENT, () => injectPlotPrompt());
+            if (ev.MESSAGE_RECEIVED) ctx.eventSource.on(ev.MESSAGE_RECEIVED, syncFromCurrentMessage);
+            if (ev.MESSAGE_SWIPED) ctx.eventSource.on(ev.MESSAGE_SWIPED, () => syncFromCurrentMessage());
+            if (ev.MESSAGE_EDITED) ctx.eventSource.on(ev.MESSAGE_EDITED, () => syncFromCurrentMessage());
             if (ev.CHAT_CHANGED) ctx.eventSource.on(ev.CHAT_CHANGED, injectPlotPrompt);
             eventsBound = true;
             injectPlotPrompt();
