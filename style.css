@@ -327,6 +327,42 @@ body.ps-modal-active .ps-glow-ring {
     margin-top: 6px;
 }
 
+/* 阶段进度控制条 */
+.ps-stage-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.ps-stage-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ps-stage-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: #ffffff;
+}
+
+.ps-stage-sub {
+    font-size: 11.5px;
+    color: rgba(255, 255, 255, 0.58);
+}
+
+.ps-stage-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
 /* 结局进度条 */
 .ps-prob-item {
     margin-bottom: 12px;
@@ -406,7 +442,8 @@ body.ps-modal-active .ps-glow-ring {
     max-width: 340px;
 }
 
-.ps-ending-card {
+.ps-ending-card,
+.ps-lore-card {
     background: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 10px;
@@ -414,7 +451,8 @@ body.ps-modal-active .ps-glow-ring {
     margin-bottom: 10px;
 }
 
-.ps-ending-top {
+.ps-ending-top,
+.ps-lore-top {
     display: flex;
     gap: 8px;
     margin-bottom: 8px;
